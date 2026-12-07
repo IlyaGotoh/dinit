@@ -20,13 +20,6 @@
  * See proc-service.h for interface documentation.
  */
 
-void base_process_service::do_smooth_recovery() noexcept
-{
-    if (!restart_ps_process()) {
-        hard_failure();
-    }
-}
-
 bool base_process_service::bring_up() noexcept
 {
     if (!open_socket()) {
@@ -36,77 +29,21 @@ bool base_process_service::bring_up() noexcept
     bool start_success;
     if (in_auto_restart) {
         start_success = restart_ps_process();
+        // (Arming of start timer is handled by restart_ps_process).
+        if (!start_success) {
+            if (stop_reason == stopped_reason_t::NORMAL) {
+                stop_reason = stopped_reason_t::FAILED;
+            }
+            failed_to_start();
+        }
     }
     else {
         restart_interval_count = 0;
-        start_success = start_ps_process(exec_arg_parts,
-                onstart_flags.starts_on_console || onstart_flags.shares_console);
-        // start_ps_process updates last_start_time, use it also for restart_interval_time:
+        start_success = launch_process();
         restart_interval_time = last_start_time;
-
-        // Arm start timer. (For restarts, this is only done once the restart interval expires).
-        if (start_success) {
-            if (start_timeout != time_val(0,0)) {
-                process_timer.arm_timer_rel(event_loop, start_timeout);
-                waiting_stopstart_timer = true;
-            }
-            else if (waiting_stopstart_timer) {
-                process_timer.stop_timer(event_loop);
-                waiting_stopstart_timer = false;
-            }
-        }
     }
 
     return start_success;
-}
-
-void base_process_service::handle_unexpected_termination() noexcept
-{
-    // unexpected termination, with possible restart
-    stop_reason = stopped_reason_t::TERMINATED;
-
-    // Now set the reason to TERMINATED_FAILED instead, if we consider it failure:
-    if (failure_conditions == failure_conditions_t::PROCESS_TERMINATES) {
-        stop_reason = stopped_reason_t::TERMINATED_FAILED;
-    }
-    else if (failure_conditions == failure_conditions_t::PROCESS_ERR) {
-        if (exit_status.was_signalled()) {
-            if (!value(exit_status.get_signal()).is_in(SIGHUP, SIGINT, SIGUSR1, SIGUSR2, SIGTERM)) {
-                stop_reason = stopped_reason_t::TERMINATED_FAILED;
-            }
-        }
-        else {
-            if (exit_status.get_exit_status() != 0) {
-                stop_reason = stopped_reason_t::TERMINATED_FAILED;
-            }
-        }
-    }
-
-    // We want to circumvent the normal process of waiting for dependents to stop before we
-    // attempt to restart, for two reasons:
-    // 1) we can restart more quickly
-    // 2) we can use the restart rate-limiting logic from restart_ps_process rather than
-    //    the usual start_ps_process (the usual bring-up).
-    // But we need to issue a forced stop and process queues, to discover our eventual target
-    // state (so we know whether we actually want to restart or not).
-    // Note we can't call forced_stop() directly here, because we need to set in_auto_restart in
-    // between do_stop() and processing queues (so that it is set correctly if restart occurs):
-
-    // Inhibit restart if outside the allowed restart parameters
-    if (!check_restart()) set_target_state(service_state_t::STOPPED);
-
-    force_stop = true;
-    do_stop();
-    services->process_queues();
-
-    if (get_state() == service_state_t::STOPPING) {
-        // We must be waiting for dependents;
-        // If we're going to restart, we can kick that off now:
-        if (get_target_state() == service_state_t::STARTED && !pinned_stopped) {
-            stopped(); // (will restart us)
-            services->process_queues();
-        }
-    }
 }
 
 bool base_process_service::start_ps_process(const std::vector<const char *> &cmd, bool on_console) noexcept
@@ -371,34 +308,19 @@ base_process_service::base_process_service(service_set *sset, string name,
     tracking_child = false;
 }
 
-void base_process_service::do_restart() noexcept
+bool base_process_service::launch_process() noexcept
 {
-    // Actually perform process restart. We may be in smooth recovery (state = STARTED) or this may
-    // be a regular restart.
-
-    waiting_restart_timer = false;
-    auto service_state = get_state();
-
     if (!start_ps_process(exec_arg_parts, have_console || onstart_flags.shares_console)) {
-        if (service_state == service_state_t::STARTING) {
-            if (stop_reason == stopped_reason_t::NORMAL) {
-                stop_reason = stopped_reason_t::FAILED;
-            }
-            failed_to_start();
-        }
-        else {
-            // smooth recovery failure
-            hard_failure();
-        }
-        services->process_queues();
+        return false;
     }
-    else {
-        // started process successfully (at least as far as fork)
-        if (start_timeout != time_val(0,0)) {
-            process_timer.arm_timer_rel(event_loop, start_timeout);
-            waiting_stopstart_timer = true;
-        }
+
+    // started process successfully (at least as far as fork)
+    if (start_timeout != time_val(0,0)) {
+        process_timer.arm_timer_rel(event_loop, start_timeout);
+        waiting_stopstart_timer = true;
     }
+
+    return true;
 }
 
 bool base_process_service::restart_ps_process() noexcept
@@ -414,7 +336,7 @@ bool base_process_service::restart_ps_process() noexcept
     time_val tdiff = current_time - last_start_time;
     if (restart_delay <= tdiff) {
         // > restart delay (normally 200ms)
-        do_restart();
+        return launch_process();
     }
     else {
         time_val timeout = restart_delay - tdiff;
@@ -491,6 +413,7 @@ void base_process_service::kill_pg(int signo) noexcept
 void base_process_service::timer_expired() noexcept
 {
     waiting_stopstart_timer = false;
+    waiting_restart_timer = false;
 
     // This handles expiry of the timer, used for limiting start/stop time and also delaying
     // before a restart. Possibilities are:
@@ -507,13 +430,22 @@ void base_process_service::timer_expired() noexcept
         log(loglevel_t::WARN, "Process for service ", get_name(), " with pid ", pid,
                 " exceeded allowed start time; cancelling.");
         start_timed_out();
-        services->process_queues();
     }
     else {
         // STARTING / STARTED, and we have no pid: must be restarting, and the restart delay timer
         // expired (smooth recovery if STARTED)
-        do_restart();
+        if (!launch_process()) {
+            if (get_state() == service_state_t::STARTING) {
+                // stop reason should already be set
+                failed_to_start();
+            }
+            else {
+                // smooth recovery failure
+                hard_failure();
+            }
+        }
     }
+    services->process_queues();
 }
 
 void base_process_service::start_timed_out() noexcept

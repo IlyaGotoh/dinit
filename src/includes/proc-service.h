@@ -276,8 +276,12 @@ class base_process_service : public service_record
     run_proc_err exec_err_info;
 
     private:
-    // Re-launch process
-    void do_restart() noexcept;
+
+    // (Re-)launch process. The start timer is armed. Restart rate limiting and delay must be
+    // performed by callers.
+    // Returns:
+    //   False if the process launch failed immediately; true otherwise
+    bool launch_process() noexcept;
 
     protected:
     // Run a child process (call after forking). Note that some parameters specify file descriptors,
@@ -289,14 +293,15 @@ class base_process_service : public service_record
 
     // Restart the process (due to start failure or unexpected termination). Restarts will be
     // rate-limited.
+    // Preconditions:
+    //   The target state is STARTED.
+    // Returns:
+    //   False if the restart failed immediately; true otherwise.
     bool restart_ps_process() noexcept;
 
     // Unrecoverable service failure occurred; for process-based services, the service can be set
     // as STOPPED immediately (as well as issuing the usual unrecoverable stop to dependents).
     void hard_failure() noexcept;
-
-    // Perform smooth recovery process
-    void do_smooth_recovery() noexcept;
 
     // Start the process, return true on success
     virtual bool bring_up() noexcept override;
@@ -306,8 +311,6 @@ class base_process_service : public service_record
 
     // Called when the process exits. The exit_status variable must be set before calling.
     virtual void handle_exit_status() noexcept = 0;
-
-    void handle_unexpected_termination() noexcept;
 
     // Called if an exec fails.
     virtual void exec_failed(run_proc_err errcode) noexcept = 0;
@@ -625,6 +628,11 @@ class process_service : public base_process_service
     virtual void bring_down() noexcept override;
     virtual void kill_with_fire() noexcept override;
 
+    void handle_unexpected_termination() noexcept;
+
+    // Perform smooth recovery process
+    void do_smooth_recovery() noexcept;
+
     bool start_stop_process(const std::vector<const char *> &cmd) noexcept;
 
     bool reserved_stop_watch : 1;
@@ -688,7 +696,7 @@ class process_service : public base_process_service
         }
     }
 
-    virtual bool check_restart() noexcept override
+    bool check_restart() noexcept
     {
         if (max_restart_interval_count != 0) {
             // Check whether we're still in the most recent restart check interval:

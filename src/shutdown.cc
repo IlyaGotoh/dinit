@@ -548,6 +548,10 @@ void do_system_shutdown(shutdown_type_t shutdown_type)
     int consfd = open("/dev/console", O_WRONLY);
     if (consfd != STDOUT_FILENO && consfd != -1) {
         dup2(consfd, STDOUT_FILENO);
+        // Close the original fd to avoid it being passed to child processes if there is a
+        // shutdown hook (in particular this stops 'lvm' on Linux from whining about a "leaked"
+        // file descriptor):
+        close(consfd);
     }
     
     loop_t loop;
